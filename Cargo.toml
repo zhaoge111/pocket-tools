@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tools-core",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Pocket Tools"]
+license = "MIT"
+
+[workspace.dependencies]
+# Core logic dependencies (zero UI dependency)
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_json_path = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+getrandom = "0.3"
+base64 = "0.22"
+infer = "0.19"
+
+# Desktop UI dependencies (GPUI Kit 1.0：单一入口统一锁定 GPUI + gpui-base + gpui-component + Lucide assets)
+gpui-kit = "1"
+rfd = "0.15"
+anyhow = "1"
+
+# Workspace internal crate
+tools-core = { path = "crates/tools-core" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

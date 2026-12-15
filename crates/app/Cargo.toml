@@ -1,0 +1,16 @@
+[package]
+name = "pocket-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "pocket-tools"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+gpui-kit.workspace = true
+rfd.workspace = true
+tools-core.workspace = true

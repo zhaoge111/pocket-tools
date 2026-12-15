@@ -1,0 +1,36 @@
+name: Build & Test (Windows)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tools-core unit tests
+        run: cargo test -p tools-core --verbose
+
+      - name: Build release portable exe
+        run: cargo build --release -p pocket-tools
+
+      - name: Upload Windows portable binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocket-tools-windows-x64
+          path: target/release/pocket-tools.exe
+          if-no-files-found: error

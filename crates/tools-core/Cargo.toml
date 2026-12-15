@@ -1,0 +1,17 @@
+[package]
+name = "tools-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_path.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+getrandom.workspace = true
+base64.workspace = true
+infer.workspace = true
