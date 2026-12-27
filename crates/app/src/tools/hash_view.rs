@@ -10,7 +10,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::{
-    ClipboardItem, Context, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
+    ClipboardItem, Context, Div, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Task, Window, div,
     px, relative,
 };
@@ -294,18 +294,20 @@ impl HashView {
     }
 
     fn copy_tsv(&mut self, cx: &mut Context<Self>) {
-        let rows = self.completed_export_rows();
-        if rows.is_empty() {
-            self.error = Some("暂无已计算完成的文件可供复制".into());
-            cx.notify();
-            return;
-        }
-        let tsv = export_tsv(&rows, self.visibility, self.uppercase);
+        let (count, tsv) = {
+            let rows = self.completed_export_rows();
+            if rows.is_empty() {
+                drop(rows);
+                self.error = Some("暂无已计算完成的文件可供复制".into());
+                cx.notify();
+                return;
+            }
+            (rows.len(), export_tsv(&rows, self.visibility, self.uppercase))
+        };
         cx.write_to_clipboard(ClipboardItem::new_string(tsv));
         self.error = None;
         self.notice = Some(format!(
-            "已复制 {} 条 TSV 表格记录（可直接粘贴到 Excel 自动分列）",
-            rows.len()
+            "已复制 {count} 条 TSV 表格记录（可直接粘贴到 Excel 自动分列）"
         ));
         cx.notify();
     }
@@ -459,7 +461,7 @@ impl HashView {
             .child(right_actions)
     }
 
-    fn render_item_card(&self, item: &HashQueueItem, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_item_card(&self, item: &HashQueueItem, cx: &mut Context<Self>) -> Div {
         let item_id = item.id;
 
         let (status_label, status_color) = match &item.state {
@@ -725,6 +727,11 @@ impl Render for HashView {
                 .filter(|it| matches!(it.state, ItemState::Done(_)))
                 .count();
 
+            let mut item_cards = Vec::with_capacity(self.items.len());
+            for it in &self.items {
+                item_cards.push(self.render_item_card(it, cx));
+            }
+
             root = root
                 .child(
                     div()
@@ -754,7 +761,7 @@ impl Render for HashView {
                         .flex()
                         .flex_col()
                         .gap(px(12.0))
-                        .children(self.items.iter().map(|it| self.render_item_card(it, cx))),
+                        .children(item_cards),
                 );
         }
 
