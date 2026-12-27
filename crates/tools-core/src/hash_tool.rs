@@ -1,14 +1,18 @@
-//! 大文件流式哈希计算（单次顺序读盘同时计算 MD5、SHA-1、SHA-256、SHA-512）与 TSV/CSV 导出。
+//! 大文件流式并行哈希计算（单次顺序读盘 + 4 核流水线同步计算 MD5、SHA-1、SHA-256、SHA-512）与 TSV/CSV 导出。
 //!
-//! 设计特点：
-//! - 固定 4 MiB 流式分块缓冲，无论文件是几 KB 还是几十 GB，内存占用恒定极低；
-//! - 单次读盘同步更新全部 4 种摘要器，界面切换显示列或大小写时零等待、永不重读磁盘；
-//! - 支持通过 `AtomicBool` 实时取消计算，以及节流进度回调（已读字节、总大小、吞吐速率）。
+//! 性能优化设计：
+//! - 1 MiB 缓存友好分块 + 有界队列（深度 4），读盘 I/O 与 4 个独立算法线程完全重叠流水线运行；
+//! - 单次顺序读盘同时驱动 4 核并行计算，峰值内存恒定仅约 6–8 MiB，支持几十 GB 超大文件；
+//! - Windows 下自动开启 `FILE_FLAG_SEQUENTIAL_SCAN` 激进内核顺序预读；
+//! - 小文件（≤ 256 KiB）走零线程开销的同步快速路径；
+//! - 支持 `AtomicBool` 毫秒级即时取消与 80ms 节流进度回调。
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::sync_channel;
 use std::time::{Duration, Instant};
 
 use md5::Md5;
@@ -17,8 +21,14 @@ use sha2::{Digest as _, Sha256, Sha512};
 
 use crate::{ToolError, ToolResult};
 
-/// 默认流式读盘缓冲区大小：4 MiB（兼顾 NVMe/SSD/HDD 顺序吞吐与极低恒定内存）。
-pub const DEFAULT_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+/// 流式分块大小：1 MiB（兼顾顺序 I/O 吞吐与 4 核共享读 L2/L3 缓存命中率）。
+pub const DEFAULT_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// 低于此阈值的小文件走无线程开销的单线程快速路径（256 KiB）。
+const SMALL_FILE_THRESHOLD: u64 = 256 * 1024;
+
+/// 每个算法线程的有界缓冲队列深度（限制在途数据量，峰值内存恒定极低）。
+const PIPELINE_CHANNEL_DEPTH: usize = 4;
 
 /// 进度回调最小时间间隔，避免高速磁盘下过度刷新 UI。
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(80);
@@ -145,8 +155,22 @@ pub fn format_byte_size(bytes: u64) -> String {
     }
 }
 
-/// 对任意流式 `Read` 执行单次遍历 4 合 1 哈希计算。
-pub fn hash_reader<R, F>(
+/// 读取尽量填满 `buf` 的一整块数据（避免底层短读产生碎片分块）。
+fn read_full_chunk<R: Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+/// 小文件同步快速路径（零线程创建开销）。
+fn hash_reader_inline<R, F>(
     mut reader: R,
     total_bytes: u64,
     cancel: &AtomicBool,
@@ -161,41 +185,25 @@ where
     let mut sha256 = Sha256::new();
     let mut sha512 = Sha512::new();
 
-    let mut buf = vec![0u8; DEFAULT_BUFFER_SIZE];
+    let mut buf = vec![0u8; 64 * 1024];
     let started = Instant::now();
-    let mut last_report = started;
     let mut bytes_read: u64 = 0;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(ToolError::Cancelled);
         }
-
-        let n = reader
-            .read(&mut buf)
+        let n = read_full_chunk(&mut reader, &mut buf)
             .map_err(|e| ToolError::Compute(format!("读取文件流失败：{e}")))?;
         if n == 0 {
             break;
         }
-
         let chunk = &buf[..n];
         md5.update(chunk);
         sha1.update(chunk);
         sha256.update(chunk);
         sha512.update(chunk);
-
         bytes_read += n as u64;
-
-        let now = Instant::now();
-        if now.duration_since(last_report) >= PROGRESS_THROTTLE {
-            let elapsed_sec = now.duration_since(started).as_secs_f64().max(0.001);
-            on_progress(HashProgress {
-                bytes_read,
-                total_bytes: total_bytes.max(bytes_read),
-                bytes_per_sec: (bytes_read as f64) / elapsed_sec,
-            });
-            last_report = now;
-        }
     }
 
     if cancel.load(Ordering::Relaxed) {
@@ -220,6 +228,190 @@ where
     })
 }
 
+/// 大文件 4 核并行扇出 + I/O 流水线计算。
+///
+/// 当前线程顺序读取 1 MiB 分块并通过 `Arc<Vec<u8>>` 零拷贝广播给 4 个独立摘要线程，
+/// 读盘与 4 套哈希计算完全并发重叠，壁钟时间逼近 `max(I/O, 最慢单算法)`。
+fn hash_reader_parallel<R, F>(
+    mut reader: R,
+    total_bytes: u64,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> ToolResult<FileHashes>
+where
+    R: Read,
+    F: FnMut(HashProgress),
+{
+    let started = Instant::now();
+    let (tx_md5, rx_md5) = sync_channel::<Arc<Vec<u8>>>(PIPELINE_CHANNEL_DEPTH);
+    let (tx_sha1, rx_sha1) = sync_channel::<Arc<Vec<u8>>>(PIPELINE_CHANNEL_DEPTH);
+    let (tx_sha256, rx_sha256) = sync_channel::<Arc<Vec<u8>>>(PIPELINE_CHANNEL_DEPTH);
+    let (tx_sha512, rx_sha512) = sync_channel::<Arc<Vec<u8>>>(PIPELINE_CHANNEL_DEPTH);
+
+    std::thread::scope(|scope| {
+        let h_md5 = scope.spawn(move || {
+            let mut hasher = Md5::new();
+            while let Ok(chunk) = rx_md5.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                hasher.update(&chunk[..]);
+            }
+            bytes_to_lower_hex(hasher.finalize().as_slice())
+        });
+
+        let h_sha1 = scope.spawn(move || {
+            let mut hasher = Sha1::new();
+            while let Ok(chunk) = rx_sha1.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                hasher.update(&chunk[..]);
+            }
+            bytes_to_lower_hex(hasher.finalize().as_slice())
+        });
+
+        let h_sha256 = scope.spawn(move || {
+            let mut hasher = Sha256::new();
+            while let Ok(chunk) = rx_sha256.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                hasher.update(&chunk[..]);
+            }
+            bytes_to_lower_hex(hasher.finalize().as_slice())
+        });
+
+        let h_sha512 = scope.spawn(move || {
+            let mut hasher = Sha512::new();
+            while let Ok(chunk) = rx_sha512.recv() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                hasher.update(&chunk[..]);
+            }
+            bytes_to_lower_hex(hasher.finalize().as_slice())
+        });
+
+        let mut bytes_read: u64 = 0;
+        let mut last_report = started;
+        let mut read_err: Option<ToolError> = None;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                read_err = Some(ToolError::Cancelled);
+                break;
+            }
+
+            let mut buf = vec![0u8; DEFAULT_BUFFER_SIZE];
+            let n = match read_full_chunk(&mut reader, &mut buf) {
+                Ok(n) => n,
+                Err(e) => {
+                    read_err = Some(ToolError::Compute(format!("读取文件流失败：{e}")));
+                    break;
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            buf.truncate(n);
+            let chunk = Arc::new(buf);
+
+            // 只要任一发送失败（说明子线程提前退出），即终止读取
+            if tx_md5.send(chunk.clone()).is_err()
+                || tx_sha1.send(chunk.clone()).is_err()
+                || tx_sha256.send(chunk.clone()).is_err()
+                || tx_sha512.send(chunk).is_err()
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    read_err = Some(ToolError::Cancelled);
+                } else {
+                    read_err = Some(ToolError::Compute("后台哈希工作线程异常中止".into()));
+                }
+                break;
+            }
+
+            bytes_read += n as u64;
+
+            let now = Instant::now();
+            if now.duration_since(last_report) >= PROGRESS_THROTTLE {
+                let elapsed_sec = now.duration_since(started).as_secs_f64().max(0.001);
+                on_progress(HashProgress {
+                    bytes_read,
+                    total_bytes: total_bytes.max(bytes_read),
+                    bytes_per_sec: (bytes_read as f64) / elapsed_sec,
+                });
+                last_report = now;
+            }
+        }
+
+        // 先显式关闭全部发送端，确保 4 个工作线程正常收敛退出，绝不死锁
+        drop(tx_md5);
+        drop(tx_sha1);
+        drop(tx_sha256);
+        drop(tx_sha512);
+
+        let md5 = h_md5.join().unwrap_or_default();
+        let sha1 = h_sha1.join().unwrap_or_default();
+        let sha256 = h_sha256.join().unwrap_or_default();
+        let sha512 = h_sha512.join().unwrap_or_default();
+
+        if let Some(err) = read_err {
+            return Err(err);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ToolError::Cancelled);
+        }
+
+        let elapsed = started.elapsed();
+        let elapsed_sec = elapsed.as_secs_f64().max(0.001);
+        on_progress(HashProgress {
+            bytes_read,
+            total_bytes: total_bytes.max(bytes_read),
+            bytes_per_sec: (bytes_read as f64) / elapsed_sec,
+        });
+
+        Ok(FileHashes {
+            md5,
+            sha1,
+            sha256,
+            sha512,
+            byte_len: bytes_read,
+            elapsed_ms: elapsed.as_millis() as u64,
+        })
+    })
+}
+
+/// 对任意流式 `Read` 执行单次遍历 4 合 1 哈希计算（按大小自动选择快速路径或 4 核并行流水线）。
+pub fn hash_reader<R, F>(
+    reader: R,
+    total_bytes: u64,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> ToolResult<FileHashes>
+where
+    R: Read,
+    F: FnMut(HashProgress),
+{
+    if total_bytes <= SMALL_FILE_THRESHOLD {
+        hash_reader_inline(reader, total_bytes, cancel, on_progress)
+    } else {
+        hash_reader_parallel(reader, total_bytes, cancel, on_progress)
+    }
+}
+
+fn open_file_sequential(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        opts.custom_flags(FILE_FLAG_SEQUENTIAL_SCAN);
+    }
+    opts.open(path)
+}
+
 /// 对本地文件执行流式 4 合 1 哈希计算（拒绝文件夹，支持超大文件）。
 pub fn hash_file<F>(path: &Path, cancel: &AtomicBool, on_progress: F) -> ToolResult<FileHashes>
 where
@@ -233,7 +425,7 @@ where
             path.display()
         )));
     }
-    let file = File::open(path)
+    let file = open_file_sequential(path)
         .map_err(|e| ToolError::Compute(format!("打开文件 {} 失败：{e}", path.display())))?;
     hash_reader(file, meta.len(), cancel, on_progress)
 }
@@ -358,10 +550,36 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_stops_immediately() {
+    fn test_parallel_pipeline_matches_inline_exact() {
+        // 构造 3.5 MiB 测试数据，验证多块并行流水线结果与单线程结果逐位一致
+        let data: Vec<u8> = (0..(3 * 1024 * 1024 + 512 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+            .collect();
+        let len = data.len() as u64;
+        let cancel = AtomicBool::new(false);
+
+        let inline = hash_reader_inline(Cursor::new(&data), len, &cancel, |_| {}).unwrap();
+        let parallel = hash_reader_parallel(Cursor::new(&data), len, &cancel, |_| {}).unwrap();
+
+        assert_eq!(inline.md5, parallel.md5);
+        assert_eq!(inline.sha1, parallel.sha1);
+        assert_eq!(inline.sha256, parallel.sha256);
+        assert_eq!(inline.sha512, parallel.sha512);
+        assert_eq!(inline.byte_len, len);
+        assert_eq!(parallel.byte_len, len);
+    }
+
+    #[test]
+    fn test_cancel_stops_immediately_both_paths() {
         let cancel = AtomicBool::new(true);
-        let err = hash_reader(Cursor::new(vec![0u8; 1024]), 1024, &cancel, |_| {}).unwrap_err();
-        assert_eq!(err, ToolError::Cancelled);
+        let err_inline =
+            hash_reader_inline(Cursor::new(vec![0u8; 1024]), 1024, &cancel, |_| {}).unwrap_err();
+        assert_eq!(err_inline, ToolError::Cancelled);
+
+        let err_parallel =
+            hash_reader_parallel(Cursor::new(vec![0u8; 2 * 1024 * 1024]), 2 * 1024 * 1024, &cancel, |_| {})
+                .unwrap_err();
+        assert_eq!(err_parallel, ToolError::Cancelled);
     }
 
     #[test]

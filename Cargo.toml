@@ -40,3 +40,19 @@ lto = "thin"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# 保持主应用小体积，同时为哈希与核心计算 crate 启用最高级循环展开与向量化优化
+[profile.release.package.tools-core]
+opt-level = 3
+
+[profile.release.package.md-5]
+opt-level = 3
+
+[profile.release.package.sha1]
+opt-level = 3
+
+[profile.release.package.sha2]
+opt-level = 3
+
+[profile.release.package.digest]
+opt-level = 3

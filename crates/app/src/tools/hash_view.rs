@@ -710,7 +710,7 @@ impl Render for HashView {
                         div()
                             .text_sm()
                             .text_color(theme::text_secondary())
-                            .child("采用 4 MiB 流式分块读盘，单次扫描同时算出 MD5 / SHA-1 / SHA-256 / SHA-512，支持数十 GB 超大文件"),
+                            .child("采用 1 MiB 流式分块 + 4 核并行流水线，单次读盘同时算出 MD5 / SHA-1 / SHA-256 / SHA-512，支持数十 GB 超大文件"),
                     )
                     .child(
                         Button::new("hash-empty-pick")
