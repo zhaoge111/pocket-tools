@@ -8,8 +8,8 @@
 use gpui_kit::{AnyView, App, AppContext as _, Window};
 
 use crate::tools::{
-    base64_view::Base64View, json_view::JsonView, password_view::PasswordView,
-    subnet_view::SubnetView, timestamp_view::TimestampView,
+    base64_view::Base64View, hash_view::HashView, json_view::JsonView,
+    password_view::PasswordView, subnet_view::SubnetView, timestamp_view::TimestampView,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -19,6 +19,7 @@ pub enum ToolId {
     Timestamp,
     Password,
     Base64,
+    FileHash,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -78,6 +79,15 @@ pub const ALL_TOOLS: &[ToolMeta] = &[
         accent_bg_hex: 0xFFF1F2,
         accent_fg_hex: 0xBE123C,
     },
+    ToolMeta {
+        id: ToolId::FileHash,
+        name: "文件哈希计算",
+        badge_text: "#",
+        summary: "多文件拖拽或选择，大文件单次流式计算 MD5 / SHA-1 / SHA-256 / SHA-512，支持 TSV/CSV 导出",
+        tags: &["MD5/SHA", "大文件流式", "批量导出"],
+        accent_bg_hex: 0xECFEFF,
+        accent_fg_hex: 0x0E7490,
+    },
 ];
 
 pub fn find_tool_meta(id: ToolId) -> &'static ToolMeta {
@@ -95,5 +105,6 @@ pub fn create_tool_view(id: ToolId, window: &mut Window, cx: &mut App) -> AnyVie
         ToolId::Timestamp => cx.new(|cx| TimestampView::new(window, cx)).into(),
         ToolId::Password => cx.new(|cx| PasswordView::new(window, cx)).into(),
         ToolId::Base64 => cx.new(|cx| Base64View::new(window, cx)).into(),
+        ToolId::FileHash => cx.new(|cx| HashView::new(window, cx)).into(),
     }
 }

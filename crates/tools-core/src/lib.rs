@@ -3,6 +3,7 @@
 //! 所有计算模块均为纯函数与无状态数据结构，可脱离 GPUI 独立进行单元测试。
 
 pub mod base64_tool;
+pub mod hash_tool;
 pub mod json_tool;
 pub mod password;
 pub mod subnet;
@@ -28,6 +29,9 @@ pub enum ToolError {
 
     #[error("超出安全限制：{0}")]
     LimitExceeded(String),
+
+    #[error("操作已取消")]
+    Cancelled,
 
     #[error("计算失败：{0}")]
     Compute(String),

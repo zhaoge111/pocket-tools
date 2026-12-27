@@ -22,6 +22,9 @@ chrono-tz = "0.10"
 getrandom = "0.3"
 base64 = "0.22"
 infer = "0.19"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
 
 # Desktop UI dependencies (GPUI Kit 1.0：单一入口统一锁定 GPUI + gpui-base + gpui-component + Lucide assets)
 gpui-kit = "1"
